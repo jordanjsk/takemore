@@ -16,4 +16,6 @@ WORKDIR /app/backend
 
 EXPOSE 8080
 
-CMD ["sh", "-c", "cp -an /app/seed_uploads/. /app/backend/static/uploads/ 2>/dev/null || true; gunicorn --bind 0.0.0.0:${PORT:-8080} app:app"]
+# UPLOAD_FOLDER peut pointer vers un disque persistant (ex. Render Disk : /var/data/uploads).
+# Sans variable, le défaut reste /app/backend/static/uploads.
+CMD ["sh", "-c", "UPLOAD_DIR=${UPLOAD_FOLDER:-/app/backend/static/uploads}; mkdir -p \"$UPLOAD_DIR\"; cp -an /app/seed_uploads/. \"$UPLOAD_DIR\"/ 2>/dev/null || true; gunicorn --bind 0.0.0.0:${PORT:-8080} app:app"]

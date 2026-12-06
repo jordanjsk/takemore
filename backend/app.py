@@ -1,8 +1,9 @@
 from flask import Flask, jsonify, request, send_from_directory, send_file, session, redirect, url_for
 from functools import wraps
 from flask_cors import CORS
-from flask_wtf.csrf import CSRFProtect, generate_csrf
-from datetime import timedelta
+from flask_wtf.csrf import CSRFProtect, CSRFError, generate_csrf
+from datetime import date, timedelta
+import re
 from flask_mail import Mail, Message
 import psycopg2
 from psycopg2.extras import RealDictCursor
@@ -26,13 +27,24 @@ logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(
 
 app = Flask(__name__, static_folder='../frontend', static_url_path='')
 
-# Configuration de la session et tout 
-app.secret_key = os.getenv('SECRET_KEY', 'cle_secrete_super_securisee_pour_production_123')
-app.config['PERMANENT_SESSION_LIFETIME'] = timedelta(hours=2)
-
 # --- GESTION DES ENVIRONNEMENTS (DEV vs PROD) ---
 FLASK_ENV = os.getenv('FLASK_ENV', 'development')
 IS_PRODUCTION = (FLASK_ENV == 'production') or (os.getenv('RENDER') == 'true')
+
+# Clé secrète : obligatoire en production (variable d'environnement uniquement).
+_secret_key = (os.getenv('SECRET_KEY') or '').strip()
+if IS_PRODUCTION:
+    if not _secret_key:
+        raise RuntimeError(
+            'SECRET_KEY est obligatoire en production. '
+            'Définissez la variable d\'environnement SECRET_KEY avant de démarrer.'
+        )
+    app.secret_key = _secret_key
+else:
+    # Développement local uniquement — jamais utilisée en production.
+    app.secret_key = _secret_key or 'dev-only-insecure-secret-key'
+app.config['PERMANENT_SESSION_LIFETIME'] = timedelta(hours=2)
+app.config['WTF_CSRF_TIME_LIMIT'] = 7200  # Aligné sur PERMANENT_SESSION_LIFETIME (2h)
 
 if IS_PRODUCTION:
     # Configuration de PRODUCTION
@@ -60,6 +72,9 @@ else:
     app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
     app.config['SESSION_COOKIE_SECURE'] = False
 
+# Cookie de session inaccessible au JavaScript (défaut Flask, rendu explicite).
+app.config['SESSION_COOKIE_HTTPONLY'] = True
+
 # Indispensable pour Flask-WTF quand le frontend et le backend ne sont pas sur le même port (ex: Live Server)
 app.config['WTF_CSRF_TRUSTED_ORIGINS'] = ALLOWED_ORIGINS
 
@@ -73,6 +88,10 @@ CORS(app, resources={
 # Protection CSRF
 csrf = CSRFProtect(app)
 
+@app.errorhandler(CSRFError)
+def handle_csrf_error(e):
+    return jsonify({'error': 'Token CSRF invalide ou expiré', 'code': 'CSRF_ERROR'}), 400
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 # Configuration PostgreSQL
@@ -84,7 +103,13 @@ POSTGRES_CONFIG = {
     'password': os.getenv('DB_PASSWORD', 'andy_password')
 }
 
-UPLOAD_FOLDER = os.path.join(BASE_DIR, 'static', 'uploads')
+# Dossier des uploads : variable d'environnement ou défaut local.
+# Sur Render Disk, définir par ex. UPLOAD_FOLDER=/var/data/uploads
+_upload_folder_env = (os.getenv('UPLOAD_FOLDER') or '').strip()
+if _upload_folder_env:
+    UPLOAD_FOLDER = os.path.abspath(_upload_folder_env)
+else:
+    UPLOAD_FOLDER = os.path.join(BASE_DIR, 'static', 'uploads')
 ALLOWED_EXTENSIONS = {'png', 'jpg', 'jpeg', 'gif', 'webp'}
 
 app.config['UPLOAD_FOLDER'] = UPLOAD_FOLDER
@@ -105,19 +130,147 @@ if not os.path.exists(UPLOAD_FOLDER):
 def allowed_file(filename):
     return '.' in filename and filename.rsplit('.', 1)[1].lower() in ALLOWED_EXTENSIONS
 
+def detect_image_format(header):
+    """Identifie un format image autorisé à partir des octets magiques (sans dépendance externe)."""
+    if not header or len(header) < 12:
+        return None
+    if header.startswith(b'\x89PNG\r\n\x1a\n'):
+        return 'png'
+    if header.startswith(b'\xff\xd8\xff'):
+        return 'jpeg'
+    if header.startswith(b'GIF87a') or header.startswith(b'GIF89a'):
+        return 'gif'
+    if header.startswith(b'RIFF') and header[8:12] == b'WEBP':
+        return 'webp'
+    return None
+
+def is_valid_image_content(file_storage):
+    """Vérifie que le contenu réel correspond à une image autorisée et à l'extension."""
+    if not file_storage or not file_storage.filename:
+        return False
+    if not allowed_file(file_storage.filename):
+        return False
+    stream = file_storage.stream
+    try:
+        position = stream.tell()
+    except Exception:
+        position = 0
+    try:
+        header = stream.read(32)
+        stream.seek(position)
+    except Exception:
+        try:
+            stream.seek(position)
+        except Exception:
+            pass
+        return False
+    detected = detect_image_format(header)
+    if not detected:
+        return False
+    ext = file_storage.filename.rsplit('.', 1)[1].lower()
+    if detected == 'jpeg':
+        return ext in ('jpg', 'jpeg')
+    return ext == detected
+
+def _upload_root_realpath():
+    return os.path.realpath(app.config['UPLOAD_FOLDER'])
+
+def local_upload_basename(image_value):
+    """
+    Retourne le nom de fichier local dans UPLOAD_FOLDER, ou None si externe / invalide.
+    Ne traite jamais les URLs externes ni les chemins hors du dossier d'uploads.
+    """
+    if not image_value or not isinstance(image_value, str):
+        return None
+    value = image_value.strip()
+    if not value:
+        return None
+    lower = value.lower()
+    if lower.startswith(('http://', 'https://', 'data:', '//')):
+        return None
+    normalized = value.replace('\\', '/').lstrip('/')
+    marker = 'static/uploads/'
+    if marker in normalized:
+        normalized = normalized.split(marker, 1)[-1]
+    basename = os.path.basename(normalized)
+    if not basename or basename != normalized.split('/')[-1]:
+        return None
+    if basename in ('.', '..') or '/' in basename or '\\' in basename:
+        return None
+    upload_root = _upload_root_realpath()
+    candidate = os.path.realpath(os.path.join(upload_root, basename))
+    if candidate != upload_root and not candidate.startswith(upload_root + os.sep):
+        return None
+    return basename
+
+def count_image_references(conn, basename):
+    """Compte les références à un fichier local (nom seul ou chemin /static/uploads/...)."""
+    variants = (
+        basename,
+        f'static/uploads/{basename}',
+        f'/static/uploads/{basename}',
+    )
+    row = conn.execute(
+        '''
+        SELECT (
+            (SELECT COUNT(*) FROM products WHERE image IN %s)
+            + (SELECT COUNT(*) FROM carousel WHERE image IN %s)
+        ) AS total
+        ''',
+        (variants, variants),
+    ).fetchone()
+    return int(row['total'] or 0) if row else 0
+
+def maybe_delete_unused_upload(conn, image_value):
+    """
+    Supprime un fichier uploadé uniquement s'il est local, présent dans UPLOAD_FOLDER,
+    et plus référencé ni par un produit ni par le carousel.
+    """
+    basename = local_upload_basename(image_value)
+    if not basename:
+        return
+    if count_image_references(conn, basename) > 0:
+        return
+    path = os.path.join(_upload_root_realpath(), basename)
+    try:
+        if os.path.isfile(path):
+            os.remove(path)
+            logging.info('Image orpheline supprimée: %s', basename)
+    except OSError as exc:
+        logging.warning('Impossible de supprimer l\'image %s: %s', basename, exc)
+
 class PostgreSQLConnection:
     def __init__(self):
+        self.conn = None
         db_url = os.getenv('DATABASE_URL') or os.getenv('INTERNAL_DATABASE_URL')
-        if db_url:
-            self.conn = psycopg2.connect(
-                db_url,
-                cursor_factory=RealDictCursor
+        source = 'DATABASE_URL' if db_url else 'DB_HOST/DB_*'
+        try:
+            if db_url:
+                self.conn = psycopg2.connect(
+                    db_url,
+                    cursor_factory=RealDictCursor
+                )
+            else:
+                self.conn = psycopg2.connect(
+                    **POSTGRES_CONFIG,
+                    cursor_factory=RealDictCursor
+                )
+        except psycopg2.Error as exc:
+            if self.conn is not None:
+                try:
+                    self.conn.close()
+                except Exception:
+                    pass
+                self.conn = None
+            # Ne jamais journaliser l'URL, le mot de passe ou la chaîne de connexion.
+            logging.error(
+                'Connexion PostgreSQL impossible (source=%s, erreur=%s, code=%s). '
+                'Vérifiez la disponibilité de la base et les variables d\'environnement.',
+                source,
+                type(exc).__name__,
+                getattr(exc, 'pgcode', None) or 'n/a',
             )
-        else:
-            self.conn = psycopg2.connect(
-                **POSTGRES_CONFIG,
-                cursor_factory=RealDictCursor
-            )
+            raise
 
     def execute(self, query, params=None):
         cursor = self.conn.cursor()
@@ -159,7 +312,7 @@ def serve_static(path):
 
 @app.route('/static/uploads/<path:filename>')
 def serve_uploads(filename):
-    return send_from_directory(UPLOAD_FOLDER, filename)
+    return send_from_directory(app.config['UPLOAD_FOLDER'], filename)
 
 def validate_email(email):
     import re
@@ -189,32 +342,91 @@ def verify_password(plain_password, hashed_password):
         except ValueError:
             return False
 
+def _wants_json_auth_response():
+    return (
+        request.is_json
+        or request.path.startswith('/api/')
+        or request.path.startswith('/admin/')
+        or request.headers.get('X-Requested-With') == 'XMLHttpRequest'
+        or 'application/json' in request.headers.get('Accept', '')
+    )
+
 # --- DÉCORATEUR POUR PROTÉGER LES ROUTES ADMIN ---
 def admin_required(f):
     @wraps(f)
     def decorated_function(*args, **kwargs):
         # 1. Vérifier si l'utilisateur est connecté
-        if 'user_id' not in session:
-            # Si c'est une requête API ou Ajax, on renvoie une erreur JSON
-            if request.is_json or request.path.startswith('/api/') or request.path.startswith('/admin/') or request.headers.get('X-Requested-With') == 'XMLHttpRequest' or 'application/json' in request.headers.get('Accept', ''):
+        user_id = session.get('user_id')
+        if not user_id:
+            if _wants_json_auth_response():
                 return jsonify({'error': 'Non authentifié. Veuillez vous connecter.'}), 401
-            # Sinon, pour les accès directs via navigateur (ex: export excel), on redirige vers l'accueil
             return redirect('/')
-            
-        # 2. Vérifier si l'utilisateur a le rôle admin
-        if session.get('role') != 'admin':
-            print(f"Tentative accès refusé: {request.path} - IP: {request.remote_addr}")
-            if request.is_json or request.path.startswith('/api/') or request.path.startswith('/admin/') or request.headers.get('X-Requested-With') == 'XMLHttpRequest' or 'application/json' in request.headers.get('Accept', ''):
+
+        # 2. Revalider en base : compte toujours existant et rôle admin actuel
+        # (évite qu'une ancienne session conserve des droits après révocation)
+        conn = get_db()
+        try:
+            user = conn.execute(
+                'SELECT id, role FROM users WHERE id = %s',
+                (user_id,),
+            ).fetchone()
+        finally:
+            conn.close()
+
+        if not user:
+            session.clear()
+            if _wants_json_auth_response():
+                return jsonify({'error': 'Non authentifié. Veuillez vous connecter.'}), 401
+            return redirect('/')
+
+        current_role = user['role']
+        session['role'] = current_role
+        if current_role != 'admin':
+            logging.warning(
+                'Tentative accès admin refusée: path=%s user_id=%s',
+                request.path,
+                user_id,
+            )
+            if _wants_json_auth_response():
                 return jsonify({'error': 'Accès refusé. Droits administrateur requis.'}), 403
             return redirect('/')
-            
-        # Si tout est OK, on exécute la fonction de la route
+
         return f(*args, **kwargs)
     return decorated_function
 
 @app.route('/api/csrf-token', methods=['GET'])
 def get_csrf_token():
     return jsonify({'csrf_token': generate_csrf()})
+
+@app.route('/api/auth/me', methods=['GET'])
+def get_current_user():
+    user_id = session.get('user_id')
+    if not user_id:
+        return jsonify({'authenticated': False, 'error': 'Non authentifié'}), 401
+
+    conn = get_db()
+    try:
+        user = conn.execute(
+            'SELECT id, name, email, role FROM users WHERE id = %s',
+            (user_id,),
+        ).fetchone()
+    finally:
+        conn.close()
+
+    if not user:
+        session.clear()
+        return jsonify({'authenticated': False, 'error': 'Session invalide'}), 401
+
+    if session.get('role') != user['role']:
+        session['role'] = user['role']
+
+    return jsonify({
+        'authenticated': True,
+        'id': user['id'],
+        'name': user['name'],
+        'email': user['email'],
+        'role': user['role'],
+    })
 
 @app.route('/api/login', methods=['POST'])
 def login():
@@ -258,7 +470,7 @@ def logout():
 
 @app.route('/api/register', methods=['POST'])
 def register():
-    data = request.json
+    data = request.get_json(silent=True) or {}
     email = data.get('email', '').strip()
     password = data.get('password', '')
     name = escape(data.get('name', '').strip())
@@ -274,6 +486,7 @@ def register():
     password_hash = hash_password(password)
     
     conn = get_db()
+    user_id = None
     try:
         c = conn.cursor()
         c.execute(
@@ -281,11 +494,14 @@ def register():
         )
         user_id = c.fetchone()['id']
         conn.commit()
-        conn.close()
+        session.permanent = True
+        session['user_id'] = user_id
+        session['role'] = 'user'
         return jsonify({'success': True, 'id': user_id, 'name': name, 'role': 'user'}), 201
     except IntegrityError:
-        conn.close()
         return jsonify({'success': False, 'message': 'Email déjà utilisé'}), 400
+    finally:
+        conn.close()
 
 @app.route('/api/products', methods=['GET'])
 def get_products():
@@ -302,6 +518,7 @@ def get_product(id):
     return jsonify(dict(product)) if product else ('', 404)
 
 @app.route('/api/products', methods=['POST'])
+@admin_required
 def create_product():
     data = request.json
     name = escape(data.get('name', '').strip())
@@ -332,11 +549,17 @@ def create_product():
     return jsonify({'id': product_id, 'success': True}), 201
 
 @app.route('/api/products/<int:id>', methods=['PUT', 'DELETE'])
+@admin_required
 def update_or_delete_product(id):
     conn = get_db()
     if request.method == 'DELETE':
+        previous = conn.execute(
+            'SELECT image FROM products WHERE id = %s', (id,)
+        ).fetchone()
         conn.execute('DELETE FROM products WHERE id = %s', (id,))
         conn.commit()
+        if previous:
+            maybe_delete_unused_upload(conn, previous.get('image'))
         conn.close()
         return jsonify({'success': True})
     elif request.method == 'PUT':
@@ -353,30 +576,41 @@ def update_or_delete_product(id):
         description = escape(data.get('description', '').strip())
         category = escape(data.get('category', '').strip())
         image = escape(data.get('image', '').strip())
+
+        previous = conn.execute(
+            'SELECT image FROM products WHERE id = %s', (id,)
+        ).fetchone()
+        previous_image = previous.get('image') if previous else None
         
         conn.execute('UPDATE products SET name=%s, price=%s, description=%s, category=%s, image=%s, stock=%s, rating=%s WHERE id=%s',
                      (name, price, description, category, image, stock, data.get('rating', 0), id))
         conn.commit()
+        if previous_image and previous_image != image:
+            maybe_delete_unused_upload(conn, previous_image)
         conn.close()
         return jsonify({'success': True})
 
-@app.route('/api/categories', methods=['GET', 'POST'])
-def categories():
+@app.route('/api/categories', methods=['GET'])
+def get_categories():
     conn = get_db()
-    if request.method == 'GET':
-        categories = conn.execute('SELECT * FROM categories').fetchall()
-        conn.close()
-        return jsonify([dict(c) for c in categories])
-    elif request.method == 'POST':
-        data = request.json
-        name = escape(data.get('name', '').strip())
-        icon = escape(data.get('icon', '').strip())
-        conn.execute('INSERT INTO categories (name, icon) VALUES (%s, %s)', (name, icon))
-        conn.commit()
-        conn.close()
-        return jsonify({'success': True}), 201
+    categories = conn.execute('SELECT * FROM categories').fetchall()
+    conn.close()
+    return jsonify([dict(c) for c in categories])
+
+@app.route('/api/categories', methods=['POST'])
+@admin_required
+def create_category():
+    data = request.json
+    name = escape(data.get('name', '').strip())
+    icon = escape(data.get('icon', '').strip())
+    conn = get_db()
+    conn.execute('INSERT INTO categories (name, icon) VALUES (%s, %s)', (name, icon))
+    conn.commit()
+    conn.close()
+    return jsonify({'success': True}), 201
 
 @app.route('/api/categories/<int:id>', methods=['DELETE'])
+@admin_required
 def delete_category(id):
     conn = get_db()
     conn.execute('DELETE FROM categories WHERE id = %s', (id,))
@@ -387,13 +621,23 @@ def delete_category(id):
 # Legacy api endpoints mapping for backwards compatibility
 @app.route('/api/orders', methods=['GET'])
 def get_orders_legacy():
+    user_id = session.get('user_id')
+    if not user_id:
+        return jsonify({'error': 'Non authentifié. Veuillez vous connecter.'}), 401
+
     conn = get_db()
-    orders = conn.execute('''
+    base_query = '''
         SELECT o.id, o.user_id, o.phone, o.total_price as total, o.status, o.created_at as date, u.name as user_name, u.email as user_email 
         FROM orders o 
         LEFT JOIN users u ON o.user_id = u.id 
-        ORDER BY o.created_at DESC
-    ''').fetchall()
+    '''
+    if session.get('role') == 'admin':
+        orders = conn.execute(base_query + 'ORDER BY o.created_at DESC').fetchall()
+    else:
+        orders = conn.execute(
+            base_query + 'WHERE o.user_id = %s ORDER BY o.created_at DESC',
+            (user_id,)
+        ).fetchall()
     
     orders_list = []
     for o in orders:
@@ -411,15 +655,14 @@ def get_orders_legacy():
 
 @app.route('/api/orders', methods=['POST'])
 def create_order_legacy():
-    data = request.json
-    try:
-        user_id = int(data.get('user_id', 1))
-    except (ValueError, TypeError):
-        user_id = 1
-        
-    if user_id == 1:
+    user_id = session.get('user_id')
+    if not user_id:
+        return jsonify({'error': 'Non authentifié. Veuillez vous connecter.'}), 401
+
+    if session.get('role') == 'admin':
         return jsonify({'error': 'L\'administrateur système ne peut pas passer de commande.'}), 403
-        
+
+    data = request.get_json(silent=True) or {}
     if 'items' not in data or not isinstance(data['items'], list) or len(data['items']) == 0:
         return jsonify({'error': 'La commande doit contenir au moins un produit.'}), 400
 
@@ -459,7 +702,7 @@ def create_order_legacy():
         })
 
     phone = escape(data.get('phone', '').strip())
-    status = escape(data.get('status', 'En attente').strip())
+    status = 'En attente'
     
     order_id = conn.execute('INSERT INTO orders (user_id, phone, total_price, status, created_at) VALUES (%s, %s, %s, %s, %s) RETURNING id',
               (user_id, phone, total_calculated, status, time.strftime("%Y-%m-%d"))
@@ -476,6 +719,7 @@ def create_order_legacy():
     return jsonify({'id': order_id, 'success': True, 'total_paye': total_calculated}), 201
 
 @app.route('/api/orders/<int:id>', methods=['PUT', 'DELETE'])
+@admin_required
 def modify_order_legacy(id):
     conn = get_db()
     if request.method == 'DELETE':
@@ -685,30 +929,39 @@ def admin_generate_invoice_route(id):
     return send_file(pdf_buffer, as_attachment=True, download_name=f"facture_{id}.pdf", mimetype="application/pdf")
 
 # Other API endpoints (Carousel, Stats, Uploads, Users) remain the same
-@app.route('/api/carousel', methods=['GET', 'POST'])
-def carousel():
+@app.route('/api/carousel', methods=['GET'])
+def get_carousel():
     conn = get_db()
-    if request.method == 'GET':
-        slides = conn.execute('SELECT * FROM carousel ORDER BY position').fetchall()
-        conn.close()
-        return jsonify([dict(s) for s in slides])
-    elif request.method == 'POST':
-        data = request.json
-        title = escape(data.get('title', '').strip())
-        text = escape(data.get('text', '').strip())
-        image = escape(data.get('image', '').strip())
-        position = data.get('position', 0)
-        conn.execute('INSERT INTO carousel (title, text, image, position) VALUES (%s, %s, %s, %s)',
-                  (title, text, image, position))
-        conn.commit()
-        conn.close()
-        return jsonify({'success': True}), 201
+    slides = conn.execute('SELECT * FROM carousel ORDER BY position').fetchall()
+    conn.close()
+    return jsonify([dict(s) for s in slides])
+
+@app.route('/api/carousel', methods=['POST'])
+@admin_required
+def create_carousel():
+    data = request.json
+    title = escape(data.get('title', '').strip())
+    text = escape(data.get('text', '').strip())
+    image = escape(data.get('image', '').strip())
+    position = data.get('position', 0)
+    conn = get_db()
+    conn.execute('INSERT INTO carousel (title, text, image, position) VALUES (%s, %s, %s, %s)',
+              (title, text, image, position))
+    conn.commit()
+    conn.close()
+    return jsonify({'success': True}), 201
 
 @app.route('/api/carousel/<int:id>', methods=['DELETE'])
+@admin_required
 def delete_carousel(id):
     conn = get_db()
+    previous = conn.execute(
+        'SELECT image FROM carousel WHERE id = %s', (id,)
+    ).fetchone()
     conn.execute('DELETE FROM carousel WHERE id = %s', (id,))
     conn.commit()
+    if previous:
+        maybe_delete_unused_upload(conn, previous.get('image'))
     conn.close()
     return jsonify({'success': True})
 
@@ -718,6 +971,48 @@ def get_reviews(product_id):
     reviews = conn.execute('SELECT * FROM reviews WHERE product_id = %s ORDER BY date DESC', (product_id,)).fetchall()
     conn.close()
     return jsonify([dict(r) for r in reviews])
+
+@app.route('/api/reviews', methods=['POST'])
+def create_review():
+    data = request.get_json(silent=True) or {}
+    try:
+        product_id = int(data.get('product_id'))
+        rating = int(data.get('rating'))
+    except (TypeError, ValueError):
+        return jsonify({'error': 'Produit et note invalides'}), 400
+
+    comment = re.sub(r'<[^>]*>', '', str(data.get('comment', ''))).strip()
+    if rating < 1 or rating > 5 or not comment:
+        return jsonify({'error': 'Note entre 1 et 5 et commentaire requis'}), 400
+    if len(comment) > 2000:
+        return jsonify({'error': 'Le commentaire dépasse 2000 caractères'}), 400
+
+    conn = get_db()
+    try:
+        product = conn.execute('SELECT id FROM products WHERE id = %s', (product_id,)).fetchone()
+        if not product:
+            return jsonify({'error': 'Produit introuvable'}), 404
+
+        user_name = 'Anonyme'
+        if session.get('user_id'):
+            user = conn.execute('SELECT name FROM users WHERE id = %s', (session['user_id'],)).fetchone()
+            if user and user['name']:
+                user_name = str(user['name']).strip() or 'Client'
+        else:
+            supplied = re.sub(r'<[^>]*>', '', str(data.get('user_name', ''))).strip()
+            user_name = supplied or 'Anonyme'
+        user_name = user_name[:80]
+
+        cursor = conn.cursor()
+        cursor.execute(
+            'INSERT INTO reviews (product_id, user_name, rating, comment, date) VALUES (%s, %s, %s, %s, %s) RETURNING id',
+            (product_id, user_name, rating, comment, date.today().isoformat()),
+        )
+        review_id = cursor.fetchone()['id']
+        conn.commit()
+        return jsonify({'success': True, 'id': review_id}), 201
+    finally:
+        conn.close()
 
 @app.route('/api/pages', methods=['GET'])
 def get_pages():
@@ -735,32 +1030,387 @@ def get_page(slug):
         return jsonify(dict(page))
     return jsonify({'error': 'Page not found'}), 404
 
+PAGE_SLUG_PATTERN = re.compile(r'^[a-z0-9]+(?:-[a-z0-9]+)*$')
+
+def read_page_fields(data):
+    if not isinstance(data, dict):
+        return None, 'Données invalides.'
+    title = str(data.get('title', '')).strip()
+    content = data.get('content', '')
+    if not isinstance(content, str):
+        return None, 'Le contenu doit être du texte.'
+    if not title:
+        return None, 'Le titre est requis.'
+    if len(title) > 200:
+        return None, 'Le titre est trop long.'
+    if len(content) > 100000:
+        return None, 'Le contenu est trop long.'
+    return {'title': title, 'content': content}, None
+
+@app.route('/api/pages', methods=['POST'])
+@admin_required
+def create_page():
+    fields, error = read_page_fields(request.json or {})
+    if error:
+        return jsonify({'error': error}), 400
+    slug = str((request.json or {}).get('slug', '')).strip().lower()
+    if not PAGE_SLUG_PATTERN.match(slug) or len(slug) > 80:
+        return jsonify({'error': 'Le slug doit contenir des lettres, des chiffres et des tirets.'}), 400
+
+    conn = get_db()
+    try:
+        conn.execute(
+            'INSERT INTO pages (slug, title, content) VALUES (%s, %s, %s)',
+            (slug, fields['title'], fields['content']),
+        )
+        conn.commit()
+    except IntegrityError:
+        conn.rollback()
+        return jsonify({'error': 'Une page avec ce slug existe déjà.'}), 409
+    finally:
+        conn.close()
+    return jsonify({'success': True, 'slug': slug}), 201
+
 @app.route('/api/pages/<slug>', methods=['PUT'])
 @admin_required
 def update_page(slug):
-    data = request.json
-    content = data.get('content', '')  # Not escaped because we want to save HTML
-    title = data.get('title', '')
-    
+    fields, error = read_page_fields(request.json or {})
+    if error:
+        return jsonify({'error': error}), 400
+
     conn = get_db()
-    conn.execute('UPDATE pages SET title = %s, content = %s WHERE slug = %s', (title, content, slug))
-    conn.commit()
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            'UPDATE pages SET title = %s, content = %s WHERE slug = %s',
+            (fields['title'], fields['content'], slug),
+        )
+        if cursor.rowcount == 0:
+            conn.rollback()
+            return jsonify({'error': 'Page not found'}), 404
+        conn.commit()
+    finally:
+        conn.close()
     return jsonify({'success': True})
 
+@app.route('/api/pages/<slug>', methods=['DELETE'])
+@admin_required
+def delete_page(slug):
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        cursor.execute('DELETE FROM pages WHERE slug = %s', (slug,))
+        if cursor.rowcount == 0:
+            conn.rollback()
+            return jsonify({'error': 'Page not found'}), 404
+        conn.commit()
+    finally:
+        conn.close()
+    return jsonify({'success': True})
+
+SHOP_CURRENCIES = ('USD', 'EUR', 'GBP')
+
+def ensure_shop_settings_table(conn):
+    conn.execute(
+        '''
+        CREATE TABLE IF NOT EXISTS shop_settings (
+            id INTEGER PRIMARY KEY,
+            shop_name TEXT NOT NULL,
+            contact_email TEXT NOT NULL DEFAULT '',
+            phone TEXT NOT NULL DEFAULT '',
+            address TEXT NOT NULL DEFAULT '',
+            currency TEXT NOT NULL DEFAULT 'USD'
+        )
+        '''
+    )
+    conn.commit()
+
+def default_shop_settings():
+    return {
+        'shop_name': 'Takemore',
+        'contact_email': '',
+        'phone': '',
+        'address': '',
+        'currency': 'USD',
+    }
+
+def read_shop_settings(conn):
+    ensure_shop_settings_table(conn)
+    row = conn.execute('SELECT * FROM shop_settings WHERE id = 1').fetchone()
+    if not row:
+        return default_shop_settings()
+    return {
+        'shop_name': row['shop_name'] or 'Takemore',
+        'contact_email': row['contact_email'] or '',
+        'phone': row['phone'] or '',
+        'address': row['address'] or '',
+        'currency': row['currency'] if row['currency'] in SHOP_CURRENCIES else 'USD',
+    }
+
+def validate_shop_settings(data):
+    if not isinstance(data, dict):
+        return None, 'Données invalides.'
+    shop_name = str(data.get('shop_name', '')).strip()
+    contact_email = str(data.get('contact_email', '')).strip()
+    phone = str(data.get('phone', '')).strip()
+    address = str(data.get('address', '')).strip()
+    currency = str(data.get('currency', '')).strip().upper()
+    if not shop_name or len(shop_name) > 80:
+        return None, 'Le nom de la boutique est requis (80 caractères maximum).'
+    if contact_email and (not validate_email(contact_email) or len(contact_email) > 120):
+        return None, 'L’adresse e-mail de contact est invalide.'
+    if len(phone) > 40 or (phone and not re.match(r'^[0-9+().\s-]{3,40}$', phone)):
+        return None, 'Le téléphone est invalide.'
+    if len(address) > 400:
+        return None, 'L’adresse est trop longue.'
+    if currency not in SHOP_CURRENCIES:
+        return None, 'La devise doit être USD, EUR ou GBP.'
+    return {
+        'shop_name': shop_name,
+        'contact_email': contact_email,
+        'phone': phone,
+        'address': address,
+        'currency': currency,
+    }, None
+
+@app.route('/api/settings', methods=['GET'])
+def get_shop_settings():
+    conn = get_db()
+    try:
+        return jsonify(read_shop_settings(conn))
+    finally:
+        conn.close()
+
+@app.route('/api/settings', methods=['PUT'])
+@admin_required
+def update_shop_settings():
+    fields, error = validate_shop_settings(request.json or {})
+    if error:
+        return jsonify({'error': error}), 400
+    conn = get_db()
+    try:
+        ensure_shop_settings_table(conn)
+        conn.execute(
+            '''
+            INSERT INTO shop_settings (id, shop_name, contact_email, phone, address, currency)
+            VALUES (1, %s, %s, %s, %s, %s)
+            ON CONFLICT (id) DO UPDATE SET
+                shop_name = EXCLUDED.shop_name,
+                contact_email = EXCLUDED.contact_email,
+                phone = EXCLUDED.phone,
+                address = EXCLUDED.address,
+                currency = EXCLUDED.currency
+            ''',
+            (
+                fields['shop_name'],
+                fields['contact_email'],
+                fields['phone'],
+                fields['address'],
+                fields['currency'],
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return jsonify({'success': True, **fields})
+
+@app.route('/api/account/password', methods=['POST'])
+@admin_required
+def change_admin_password():
+    data = request.json or {}
+    current_password = data.get('current_password', '')
+    new_password = data.get('new_password', '')
+    if not isinstance(current_password, str) or not isinstance(new_password, str):
+        return jsonify({'error': 'Données invalides.'}), 400
+    if len(new_password) < 6:
+        return jsonify({'error': 'Le nouveau mot de passe doit contenir au moins 6 caractères.'}), 400
+    if new_password == current_password:
+        return jsonify({'error': 'Le nouveau mot de passe doit être différent de l’actuel.'}), 400
+
+    user_id = session.get('user_id')
+    conn = get_db()
+    try:
+        user = conn.execute('SELECT password FROM users WHERE id = %s', (user_id,)).fetchone()
+        if not user or not verify_password(current_password, user['password']):
+            return jsonify({'error': 'Le mot de passe actuel est incorrect.'}), 400
+        conn.execute(
+            'UPDATE users SET password = %s WHERE id = %s',
+            (hash_password(new_password), user_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return jsonify({'success': True})
+
+VISIT_KINDS = ('catalog', 'product', 'page')
+
+def ensure_visit_table(conn):
+    conn.execute(
+        '''
+        CREATE TABLE IF NOT EXISTS visit_events (
+            id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+            visitor_hash TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            target TEXT NOT NULL DEFAULT '',
+            visited_on DATE NOT NULL DEFAULT CURRENT_DATE
+        )
+        '''
+    )
+    conn.execute(
+        '''
+        CREATE UNIQUE INDEX IF NOT EXISTS visit_events_once
+        ON visit_events (visitor_hash, kind, target, visited_on)
+        '''
+    )
+    conn.commit()
+
+def month_start_sql(offset_months=0):
+    if offset_months == 0:
+        return "date_trunc('month', CURRENT_DATE)::date"
+    return f"(date_trunc('month', CURRENT_DATE) - INTERVAL '{int(offset_months)} month')::date"
+
+@app.route('/api/visits', methods=['POST'])
+def record_visit():
+    data = request.json or {}
+    visitor = str(data.get('visitor', '')).strip().lower()
+    kind = str(data.get('kind', '')).strip()
+    target = str(data.get('target', '')).strip()
+    if not re.fullmatch(r'[a-f0-9]{16,64}', visitor):
+        return jsonify({'error': 'Visiteur invalide.'}), 400
+    if kind not in VISIT_KINDS:
+        return jsonify({'error': 'Type de visite invalide.'}), 400
+    if kind == 'catalog':
+        target = ''
+    elif kind == 'product':
+        if not re.fullmatch(r'\d{1,12}', target):
+            return jsonify({'error': 'Produit invalide.'}), 400
+    elif not PAGE_SLUG_PATTERN.match(target) or len(target) > 80:
+        return jsonify({'error': 'Page invalide.'}), 400
+
+    visitor_hash = hashlib.sha256(visitor.encode('utf-8')).hexdigest()
+    conn = get_db()
+    try:
+        ensure_visit_table(conn)
+        cursor = conn.cursor()
+        cursor.execute(
+            '''
+            INSERT INTO visit_events (visitor_hash, kind, target, visited_on)
+            VALUES (%s, %s, %s, CURRENT_DATE)
+            ON CONFLICT (visitor_hash, kind, target, visited_on) DO NOTHING
+            ''',
+            (visitor_hash, kind, target),
+        )
+        recorded = cursor.rowcount == 1
+        conn.commit()
+    finally:
+        conn.close()
+    return jsonify({'success': True, 'recorded': recorded})
+
+@app.route('/api/visits/stats', methods=['GET'])
+@admin_required
+def get_visit_stats():
+    conn = get_db()
+    try:
+        ensure_visit_table(conn)
+        day_rows = conn.execute(
+            '''
+            SELECT d.day::date AS visited_on, COUNT(v.id) AS total
+            FROM generate_series(
+                CURRENT_DATE - INTERVAL '6 days',
+                CURRENT_DATE,
+                INTERVAL '1 day'
+            ) AS d(day)
+            LEFT JOIN visit_events v ON v.visited_on = d.day::date
+            GROUP BY d.day
+            ORDER BY d.day
+            '''
+        ).fetchall()
+        days = [
+            {'date': row['visited_on'].isoformat(), 'count': int(row['total'] or 0)}
+            for row in day_rows
+        ]
+
+        def count_since(condition, params=()):
+            row = conn.execute(
+                f'SELECT COUNT(*) AS total FROM visit_events WHERE {condition}',
+                params,
+            ).fetchone()
+            return int(row['total'] or 0)
+
+        month = count_since(f"visited_on >= {month_start_sql(0)}")
+        previous_month = count_since(
+            f"visited_on >= {month_start_sql(1)} AND visited_on < {month_start_sql(0)}"
+        )
+        catalog_month = count_since(
+            f"kind = 'catalog' AND visited_on >= {month_start_sql(0)}"
+        )
+        order_row = conn.execute(
+            '''
+            SELECT COUNT(*) AS total FROM orders
+            WHERE created_at >= to_char(date_trunc('month', CURRENT_DATE), 'YYYY-MM-DD')
+            '''
+        ).fetchone()
+        orders_month = int(order_row['total'] or 0)
+        product_rows = conn.execute(
+            '''
+            SELECT v.target, COUNT(*) AS views, COALESCE(p.name, '') AS name
+            FROM visit_events v
+            LEFT JOIN products p ON p.id::text = v.target
+            WHERE v.kind = 'product'
+              AND v.visited_on >= CURRENT_DATE - INTERVAL '29 days'
+            GROUP BY v.target, p.name
+            ORDER BY views DESC, v.target
+            LIMIT 5
+            '''
+        ).fetchall()
+    finally:
+        conn.close()
+
+    change = None
+    if previous_month > 0:
+        change = round((month - previous_month) * 100 / previous_month, 1)
+    conversion = None
+    if catalog_month > 0:
+        conversion = round(orders_month * 100 / catalog_month, 1)
+
+    return jsonify({
+        'today': days[-1]['count'] if days else 0,
+        'month': month,
+        'previous_month': previous_month,
+        'month_change': change,
+        'catalog_visits_month': catalog_month,
+        'orders_month': orders_month,
+        'conversion': conversion,
+        'days': days,
+        'products': [
+            {
+                'id': row['target'],
+                'name': row['name'] or f"Produit {row['target']}",
+                'views': int(row['views']),
+            }
+            for row in product_rows
+        ],
+    })
+
 @app.route('/api/upload', methods=['POST'])
+@admin_required
 def upload_file():
     if 'file' not in request.files: return jsonify({'error': 'No file'}), 400
     file = request.files['file']
     if file.filename == '': return jsonify({'error': 'No file selected'}), 400
-    if file and allowed_file(file.filename):
-        filename = secure_filename(file.filename)
-        timestamp = str(int(time.time() * 1000))
-        name, ext = os.path.splitext(filename)
-        filename = f"{name}_{timestamp}{ext}"
-        file.save(os.path.join(app.config['UPLOAD_FOLDER'], filename))
-        return jsonify({'success': True, 'filename': filename})
-    return jsonify({'error': 'Invalid file type'}), 400
+    if not allowed_file(file.filename):
+        return jsonify({'error': 'Invalid file type'}), 400
+    if not is_valid_image_content(file):
+        return jsonify({'error': 'Invalid image content'}), 400
+    filename = secure_filename(file.filename)
+    if not filename or not allowed_file(filename):
+        return jsonify({'error': 'Invalid file type'}), 400
+    timestamp = str(int(time.time() * 1000))
+    name, ext = os.path.splitext(filename)
+    filename = f"{name}_{timestamp}{ext}"
+    destination = os.path.join(app.config['UPLOAD_FOLDER'], filename)
+    file.save(destination)
+    return jsonify({'success': True, 'filename': filename})
 
 # Cache mémoire simple pour les statistiques (évite de spammer la base de données)
 stats_cache = {
