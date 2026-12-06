@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from factories import create_order
 from helpers import get_csrf_headers
 
 
@@ -517,3 +518,78 @@ def test_update_product_rejects_non_numeric_stock(client, test_admin, test_produ
     assert response.status_code == 400
     payload = response.get_json()
     assert payload["error"] == "Prix et stock doivent être des nombres"
+
+
+def test_delete_product_without_orders_succeeds(client, test_admin, test_product):
+    _login_as_admin(client, test_admin)
+    headers = get_csrf_headers(client)
+    response = client.delete(f"/api/products/{test_product['id']}", headers=headers)
+    assert response.status_code == 200
+    assert response.get_json()["success"] is True
+    assert client.get(f"/api/products/{test_product['id']}").status_code == 404
+
+
+def test_delete_ordered_product_preserves_order_history(
+    client, test_admin, test_user, test_product, db_connection
+):
+    historical_name = test_product["name"]
+    historical_price = float(test_product["price"])
+    order = create_order(
+        db_connection,
+        test_user["id"],
+        [
+            {
+                "product_id": test_product["id"],
+                "quantity": 2,
+                "price": historical_price,
+                "product_name": historical_name,
+                "product_image": test_product["image"],
+            }
+        ],
+    )
+    db_connection.commit()
+
+    _login_as_admin(client, test_admin)
+    headers = get_csrf_headers(client)
+    delete_response = client.delete(
+        f"/api/products/{test_product['id']}",
+        headers=headers,
+    )
+    assert delete_response.status_code == 200
+    assert delete_response.get_json()["success"] is True
+
+    detail = client.get(f"/admin/orders/{order['id']}")
+    assert detail.status_code == 200
+    payload = detail.get_json()
+    assert float(payload["total_price"]) == historical_price * 2
+    assert len(payload["items"]) == 1
+    assert payload["items"][0]["name"] == historical_name
+    assert float(payload["items"][0]["price"]) == historical_price
+    assert int(payload["items"][0]["quantity"]) == 2
+
+
+def test_delete_product_with_reviews_returns_success_not_500(
+    client, test_admin, test_product
+):
+    headers = get_csrf_headers(client)
+    review = client.post(
+        "/api/reviews",
+        headers=headers,
+        json={
+            "product_id": test_product["id"],
+            "rating": 5,
+            "comment": "Avis avant suppression",
+            "user_name": "Client",
+        },
+    )
+    assert review.status_code == 201
+
+    _login_as_admin(client, test_admin)
+    admin_headers = get_csrf_headers(client)
+    response = client.delete(
+        f"/api/products/{test_product['id']}",
+        headers=admin_headers,
+    )
+    assert response.status_code == 200
+    assert response.get_json()["success"] is True
+    assert client.get(f"/api/products/{test_product['id']}").status_code == 404

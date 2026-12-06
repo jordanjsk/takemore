@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
+import { useShopSettings } from '../../hooks/useShopSettings'
 import { changeAdminPassword, fetchShopSettings, updateShopSettings } from '../../services/settings'
 import {
   CURRENCY_LABELS,
@@ -34,6 +35,7 @@ interface AdminSettingsSectionProps {
 }
 
 export function AdminSettingsSection({ onUnsavedChangesChange }: AdminSettingsSectionProps) {
+  const { setSettings: setGlobalSettings } = useShopSettings()
   const [saved, setSaved] = useState<ShopSettings>(EMPTY_SETTINGS)
   const [draft, setDraft] = useState<ShopSettings>(EMPTY_SETTINGS)
   const [isLoading, setIsLoading] = useState(true)
@@ -113,6 +115,7 @@ export function AdminSettingsSection({ onUnsavedChangesChange }: AdminSettingsSe
       const stored = await updateShopSettings(next)
       setSaved(stored)
       setDraft(stored)
+      setGlobalSettings(stored)
       setShopFeedback({ type: 'success', message: 'Paramètres enregistrés.' })
     } catch (reason: unknown) {
       setShopFeedback({

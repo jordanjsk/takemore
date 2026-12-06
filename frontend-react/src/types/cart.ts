@@ -1,3 +1,5 @@
+import { DEFAULT_SHOP_CURRENCY, resolveShopCurrency } from './settings'
+
 export interface CartItem {
   id: number
   name: string
@@ -40,8 +42,30 @@ export function roundMoney(value: number): number {
   return Math.round((value + Number.EPSILON) * 100) / 100
 }
 
-export function formatMoney(amount: number): string {
-  return `$${roundMoney(amount).toFixed(2)}`
+/**
+ * Formate un montant avec la devise boutique (codes ISO).
+ * Fallback USD si la devise est absente ou invalide.
+ * Aucune conversion : affichage uniquement.
+ */
+export function formatMoney(
+  amount: number,
+  currency: string | null | undefined = DEFAULT_SHOP_CURRENCY,
+): string {
+  const code = resolveShopCurrency(currency)
+  const safeAmount = Number.isFinite(amount) ? roundMoney(amount) : 0
+  try {
+    return new Intl.NumberFormat(undefined, {
+      style: 'currency',
+      currency: code,
+      currencyDisplay: 'symbol',
+    }).format(safeAmount)
+  } catch {
+    return new Intl.NumberFormat(undefined, {
+      style: 'currency',
+      currency: DEFAULT_SHOP_CURRENCY,
+      currencyDisplay: 'symbol',
+    }).format(safeAmount)
+  }
 }
 
 export function calculateCartTotals(items: CartItem[]): CartTotals {

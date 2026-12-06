@@ -1,28 +1,13 @@
-import { useEffect, useState } from 'react'
 import { FOOTER_COLUMNS } from '../data/footerPages'
-import { fetchShopSettings } from '../services/settings'
-import { CURRENCY_LABELS, type ShopSettings } from '../types/settings'
+import { useShopSettings } from '../hooks/useShopSettings'
+import { CURRENCY_LABELS } from '../types/settings'
 
 interface FooterProps {
   onOpenPage?: (slug: string) => void
 }
 
 export function Footer({ onOpenPage }: FooterProps) {
-  const [settings, setSettings] = useState<ShopSettings | null>(null)
-
-  useEffect(() => {
-    let active = true
-    fetchShopSettings()
-      .then((data) => {
-        if (active) setSettings(data)
-      })
-      .catch(() => {
-        if (active) setSettings(null)
-      })
-    return () => {
-      active = false
-    }
-  }, [])
+  const { settings } = useShopSettings()
 
   const shopName = settings?.shop_name || 'Takemore'
   const contactParts = [

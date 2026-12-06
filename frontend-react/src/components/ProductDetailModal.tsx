@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import type { Product, Review } from '../types/product'
 import { fetchReviews, submitReview } from '../services/products'
-import { formatMoney } from '../types/cart'
+import { useFormatMoney } from '../hooks/useShopSettings'
 import { getProductBadges, getProductImageUrl, PLACEHOLDER_IMAGE } from '../utils/image'
 import { ProductCard } from './ProductCard'
 
@@ -41,6 +41,7 @@ export function ProductDetailModal({
   onToggleWishlist,
   onSelectProduct,
 }: ProductDetailModalProps) {
+  const formatMoney = useFormatMoney()
   const [tab, setTab] = useState<DetailTab>('description')
   const [imageSrc, setImageSrc] = useState(PLACEHOLDER_IMAGE)
   const [reviews, setReviews] = useState<Review[]>([])

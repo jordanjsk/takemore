@@ -162,12 +162,13 @@ def create_order(
     status: str = DEFAULT_ORDER_STATUS,
     created_at: str = DEFAULT_ORDER_CREATED_AT,
 ) -> dict[str, Any]:
-    """Crée une commande et ses lignes, sans snapshots produit (route Flask actuelle).
+    """Crée une commande et ses lignes, avec snapshots produit optionnels.
 
     Chaque élément de ``items`` doit fournir :
     - ``product_id`` (ou ``id``)
     - ``quantity`` (ou ``qty``)
     - ``price`` (prix unitaire)
+    - ``product_name`` / ``product_image`` (optionnels)
     """
     if not items:
         raise ValueError("Une commande de test doit contenir au moins une ligne.")
@@ -191,6 +192,8 @@ def create_order(
                 "product_id": product_id_int,
                 "quantity": quantity_int,
                 "price": unit_price_float,
+                "product_name": raw.get("product_name"),
+                "product_image": raw.get("product_image"),
             }
         )
 
@@ -211,11 +214,19 @@ def create_order(
         for item in normalized_items:
             cursor.execute(
                 """
-                INSERT INTO order_items (order_id, product_id, quantity, price)
-                VALUES (%s, %s, %s, %s)
-                RETURNING id, order_id, product_id, quantity, price
+                INSERT INTO order_items
+                    (order_id, product_id, product_name, product_image, quantity, price)
+                VALUES (%s, %s, %s, %s, %s, %s)
+                RETURNING id, order_id, product_id, product_name, product_image, quantity, price
                 """,
-                (order_id, item["product_id"], item["quantity"], item["price"]),
+                (
+                    order_id,
+                    item["product_id"],
+                    item["product_name"],
+                    item["product_image"],
+                    item["quantity"],
+                    item["price"],
+                ),
             )
             line_row = cursor.fetchone()
             line_columns = _column_names(cursor)
@@ -232,6 +243,18 @@ def create_order(
                             item["product_id"],
                             columns=line_columns,
                         )
+                    ),
+                    "product_name": _read_field(
+                        line_row,
+                        "product_name",
+                        item["product_name"],
+                        columns=line_columns,
+                    ),
+                    "product_image": _read_field(
+                        line_row,
+                        "product_image",
+                        item["product_image"],
+                        columns=line_columns,
                     ),
                     "quantity": int(
                         _read_field(

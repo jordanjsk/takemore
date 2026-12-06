@@ -4,11 +4,14 @@ import './index.css'
 import './styles/legacy.css'
 import App from './App.tsx'
 import { CartProvider } from './hooks/useCart'
+import { ShopSettingsProvider } from './hooks/useShopSettings'
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    <CartProvider>
-      <App />
-    </CartProvider>
+    <ShopSettingsProvider>
+      <CartProvider>
+        <App />
+      </CartProvider>
+    </ShopSettingsProvider>
   </StrictMode>,
 )

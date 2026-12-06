@@ -3,7 +3,7 @@ import { Pagination } from '../Pagination'
 import { fetchAdminOrders, fetchAdminUsers } from '../../services/admin'
 import type { AdminOrder, AdminUser } from '../../types/admin'
 import { ADMIN_PAGE_SIZE } from '../../types/admin'
-import { formatMoney } from '../../types/cart'
+import { useFormatMoney } from '../../hooks/useShopSettings'
 
 const ROLE_FILTERS = [
   { value: 'user', label: 'Client' },
@@ -60,6 +60,7 @@ function matchesSearch(user: AdminUser, term: string): boolean {
 }
 
 export function AdminUsersSection() {
+  const formatMoney = useFormatMoney()
   const [users, setUsers] = useState<AdminUser[]>([])
   const [isLoading, setIsLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)

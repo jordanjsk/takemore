@@ -1,7 +1,6 @@
 import { apiRequest } from './api'
 import {
-  SHOP_CURRENCIES,
-  type ShopCurrency,
+  resolveShopCurrency,
   type ShopSettings,
 } from '../types/settings'
 
@@ -14,10 +13,6 @@ function normalizeSettings(data: unknown): ShopSettings {
     throw new Error('Réponse inattendue pour les paramètres.')
   }
   const raw = data as Record<string, unknown>
-  const currency = readText(raw.currency).trim().toUpperCase()
-  if (!SHOP_CURRENCIES.includes(currency as ShopCurrency)) {
-    throw new Error('Réponse inattendue pour la devise.')
-  }
   const shopName = readText(raw.shop_name).trim()
   if (!shopName) {
     throw new Error('Réponse inattendue pour le nom de la boutique.')
@@ -27,7 +22,7 @@ function normalizeSettings(data: unknown): ShopSettings {
     contact_email: readText(raw.contact_email).trim(),
     phone: readText(raw.phone).trim(),
     address: readText(raw.address).trim(),
-    currency: currency as ShopCurrency,
+    currency: resolveShopCurrency(raw.currency),
   }
 }
 

@@ -13,6 +13,7 @@ import { ProductDetailModal } from '../components/ProductDetailModal'
 import { Pagination } from '../components/Pagination'
 import { Footer } from '../components/Footer'
 import { WishlistView } from '../components/WishlistView'
+import { useFormatMoney } from '../hooks/useShopSettings'
 import { getProductImageUrl, PLACEHOLDER_IMAGE } from '../utils/image'
 import { recordVisit } from '../services/visits'
 
@@ -29,6 +30,7 @@ export function CatalogPage({
   onOpenPage,
   currentUser,
 }: CatalogPageProps) {
+  const formatMoney = useFormatMoney()
   const [isCartOpen, setIsCartOpen] = useState(false)
   const [isWishlistView, setIsWishlistView] = useState(false)
   const [selectedProduct, setSelectedProduct] = useState<Product | null>(null)
@@ -232,7 +234,7 @@ export function CatalogPage({
                     />
                     <div className="pub-product-info">
                       <h3>{product.name}</h3>
-                      <div className="pub-product-price">${Number(product.price).toFixed(2)}</div>
+                      <div className="pub-product-price">{formatMoney(Number(product.price))}</div>
                     </div>
                   </div>
                 ))}

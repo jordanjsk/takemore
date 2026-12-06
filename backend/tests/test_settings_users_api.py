@@ -123,7 +123,18 @@ def test_update_settings_rejects_invalid_currency(client, test_admin):
     )
     assert response.status_code == 400
     payload = response.get_json()
-    assert payload["error"] == "La devise doit être USD, EUR ou GBP."
+    assert payload["error"] == "La devise doit être USD, EUR, GBP ou CDF."
+
+
+def test_admin_can_set_cdf_currency(client, test_admin):
+    _login_as_admin(client, test_admin)
+    headers = get_csrf_headers(client)
+    body = _valid_settings(currency="CDF")
+    response = client.put("/api/settings", headers=headers, json=body)
+    assert response.status_code == 200
+    payload = response.get_json()
+    assert payload["success"] is True
+    assert payload["currency"] == "CDF"
 
 
 def test_update_settings_rejects_invalid_email(client, test_admin):

@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { useFormatMoney } from '../hooks/useShopSettings'
 import type { Product } from '../types/product'
 import { getProductImageUrl, getProductBadges, PLACEHOLDER_IMAGE } from '../utils/image'
 
@@ -19,6 +20,7 @@ export function ProductCard({
   onOpen,
   onRemove,
 }: ProductCardProps) {
+  const formatMoney = useFormatMoney()
   const [imageSrc, setImageSrc] = useState<string>(() =>
     getProductImageUrl(product.image),
   )
@@ -27,7 +29,7 @@ export function ProductCard({
   const badges = getProductBadges(product)
   const ratingValue = Number(product.rating ?? 0)
   const starCount = Math.max(0, Math.min(5, Math.floor(ratingValue)))
-  const formattedPrice = Number(product.price ?? 0).toFixed(2)
+  const formattedPrice = formatMoney(Number(product.price ?? 0))
   const isOutOfStock = product.stock !== null && product.stock <= 0
 
   function handleAddToCart(e: React.MouseEvent) {
@@ -107,7 +109,7 @@ export function ProductCard({
           <span>{ratingValue > 0 ? ratingValue.toFixed(1) : ''}</span>
         </div>
 
-        <div className="pub-product-price">${formattedPrice}</div>
+        <div className="pub-product-price">{formattedPrice}</div>
 
         <button
           type="button"

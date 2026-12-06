@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { logout, type AuthUser } from '../services/auth'
 import { fetchMyOrders } from '../services/orders'
 import type { CustomerOrder } from '../types/order'
-import { formatMoney } from '../types/cart'
+import { useFormatMoney } from '../hooks/useShopSettings'
 import { getProductImageUrl, PLACEHOLDER_IMAGE } from '../utils/image'
 
 interface AccountPageProps {
@@ -48,6 +48,7 @@ function OrderImage({ image, name }: { image: string | null; name: string }) {
 }
 
 export function AccountPage({ user, onBack, onLoggedOut }: AccountPageProps) {
+  const formatMoney = useFormatMoney()
   const isAdmin = user.role === 'admin'
   const [orders, setOrders] = useState<CustomerOrder[]>([])
   const [isLoading, setIsLoading] = useState(!isAdmin)

@@ -10,7 +10,7 @@ import {
   uploadProductImage,
   validateProductImageFile,
 } from '../../services/products'
-import { formatMoney } from '../../types/cart'
+import { useFormatMoney } from '../../hooks/useShopSettings'
 import type { Category, Product } from '../../types/product'
 import { getProductImageUrl, PLACEHOLDER_IMAGE } from '../../utils/image'
 
@@ -87,6 +87,7 @@ function ProductThumb({ image, name }: { image: string | null; name: string }) {
 }
 
 export function AdminProductsSection() {
+  const formatMoney = useFormatMoney()
   const [products, setProducts] = useState<Product[]>([])
   const [categories, setCategories] = useState<Category[]>([])
   const [categoriesError, setCategoriesError] = useState<string | null>(null)

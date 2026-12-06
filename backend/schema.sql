@@ -41,6 +41,7 @@ CREATE TABLE reviews (
     CONSTRAINT fk_reviews_product
         FOREIGN KEY (product_id)
         REFERENCES products(id)
+        ON DELETE SET NULL
 );
 
 CREATE TABLE orders (
@@ -71,7 +72,7 @@ CREATE TABLE order_items (
     CONSTRAINT fk_order_items_product
         FOREIGN KEY (product_id)
         REFERENCES products(id)
-        ON DELETE CASCADE
+        ON DELETE SET NULL
 );
 
 CREATE TABLE pages (

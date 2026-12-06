@@ -175,8 +175,7 @@ def test_create_order_rejects_missing_items(client, test_user):
     assert payload["error"] == "La commande doit contenir au moins un produit."
 
 
-def test_create_order_treats_zero_quantity_as_default_one(client, test_user, test_product):
-    # Comportement actuel : `0 or default` fait passer quantity: 0 à 1.
+def test_create_order_rejects_zero_quantity(client, test_user, test_product):
     _login_as_user(client, test_user)
     headers = get_csrf_headers(client)
     response = client.post(
@@ -192,20 +191,9 @@ def test_create_order_treats_zero_quantity_as_default_one(client, test_user, tes
             ],
         },
     )
-    assert response.status_code == 201
+    assert response.status_code == 400
     payload = response.get_json()
-    assert payload["success"] is True
-    assert isinstance(payload["id"], int)
-    assert float(payload["total_paye"]) == float(test_product["price"]) * 1
-
-    orders_response = client.get("/api/orders")
-    assert orders_response.status_code == 200
-    orders = orders_response.get_json()
-    created = next((item for item in orders if item["id"] == payload["id"]), None)
-    assert created is not None
-    assert isinstance(created["items"], list)
-    assert len(created["items"]) == 1
-    assert int(created["items"][0]["qty"]) == 1
+    assert payload["error"] == "La quantité doit être supérieure à 0."
 
 
 def test_create_order_rejects_negative_quantity(client, test_user, test_product):
@@ -227,6 +215,143 @@ def test_create_order_rejects_negative_quantity(client, test_user, test_product)
     assert response.status_code == 400
     payload = response.get_json()
     assert payload["error"] == "La quantité doit être supérieure à 0."
+
+
+def test_create_order_accepts_positive_integer_quantity(
+    client, test_user, test_product, db_connection
+):
+    _login_as_user(client, test_user)
+    headers = get_csrf_headers(client)
+    response = client.post(
+        "/api/orders",
+        headers=headers,
+        json={
+            "phone": "+243800000015",
+            "items": [{"id": test_product["id"], "quantity": 2}],
+        },
+    )
+    assert response.status_code == 201
+    payload = response.get_json()
+    assert payload["success"] is True
+    assert float(payload["total_paye"]) == float(test_product["price"]) * 2
+
+
+def test_create_order_rejects_float_quantity_1_5(
+    client, test_user, test_product, db_connection
+):
+    initial_stock = int(test_product["stock"])
+    _login_as_user(client, test_user)
+    headers = get_csrf_headers(client)
+    response = client.post(
+        "/api/orders",
+        headers=headers,
+        json={
+            "phone": "+243800000016",
+            "items": [{"id": test_product["id"], "quantity": 1.5}],
+        },
+    )
+    assert response.status_code == 400
+    assert response.get_json()["error"] == "Quantité invalide."
+    assert client.get("/api/orders").get_json() == []
+    with db_connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT stock FROM products WHERE id = %s",
+            (test_product["id"],),
+        )
+        row = cursor.fetchone()
+    assert int(row[0] if isinstance(row, (tuple, list)) else row["stock"]) == initial_stock
+
+
+def test_create_order_rejects_float_quantity_2_0(client, test_user, test_product):
+    _login_as_user(client, test_user)
+    headers = get_csrf_headers(client)
+    response = client.post(
+        "/api/orders",
+        headers=headers,
+        json={
+            "phone": "+243800000017",
+            "items": [{"id": test_product["id"], "quantity": 2.0}],
+        },
+    )
+    assert response.status_code == 400
+    assert response.get_json()["error"] == "Quantité invalide."
+
+
+def test_create_order_rejects_boolean_quantity(client, test_user, test_product):
+    _login_as_user(client, test_user)
+    headers = get_csrf_headers(client)
+    response = client.post(
+        "/api/orders",
+        headers=headers,
+        json={
+            "phone": "+243800000018",
+            "items": [{"id": test_product["id"], "quantity": True}],
+        },
+    )
+    assert response.status_code == 400
+    assert response.get_json()["error"] == "Quantité invalide."
+
+
+def test_create_order_rejects_null_quantity(client, test_user, test_product):
+    _login_as_user(client, test_user)
+    headers = get_csrf_headers(client)
+    response = client.post(
+        "/api/orders",
+        headers=headers,
+        json={
+            "phone": "+243800000019",
+            "items": [{"id": test_product["id"], "quantity": None}],
+        },
+    )
+    assert response.status_code == 400
+    assert response.get_json()["error"] == "Quantité invalide."
+
+
+def test_create_order_rejects_missing_quantity(client, test_user, test_product):
+    _login_as_user(client, test_user)
+    headers = get_csrf_headers(client)
+    response = client.post(
+        "/api/orders",
+        headers=headers,
+        json={
+            "phone": "+243800000020",
+            "items": [{"id": test_product["id"]}],
+        },
+    )
+    assert response.status_code == 400
+    assert response.get_json()["error"] == "Quantité invalide."
+
+
+def test_create_order_rejects_empty_string_quantity(client, test_user, test_product):
+    _login_as_user(client, test_user)
+    headers = get_csrf_headers(client)
+    response = client.post(
+        "/api/orders",
+        headers=headers,
+        json={
+            "phone": "+243800000021",
+            "items": [{"id": test_product["id"], "quantity": ""}],
+        },
+    )
+    assert response.status_code == 400
+    assert response.get_json()["error"] == "Quantité invalide."
+
+
+def test_create_order_rejects_non_numeric_string_quantity(
+    client, test_user, test_product
+):
+    _login_as_user(client, test_user)
+    headers = get_csrf_headers(client)
+    response = client.post(
+        "/api/orders",
+        headers=headers,
+        json={
+            "phone": "+243800000022",
+            "items": [{"id": test_product["id"], "quantity": "abc"}],
+        },
+    )
+    assert response.status_code == 400
+    assert response.get_json()["error"] == "Quantité invalide."
 
 
 def test_create_order_rejects_unknown_product(client, test_user):
@@ -533,3 +658,180 @@ def test_admin_order_invoice_smoke(client, test_admin, test_order):
     assert len(response.data) > 0
     # Signature PDF en mémoire (pas de fichier permanent).
     assert response.data.startswith(b"%PDF")
+
+
+def test_create_order_decrements_stock(client, test_user, test_product, db_connection):
+    initial_stock = int(test_product["stock"])
+    quantity = 3
+    assert initial_stock >= quantity
+
+    _login_as_user(client, test_user)
+    headers = get_csrf_headers(client)
+    response = client.post(
+        "/api/orders",
+        headers=headers,
+        json={
+            "phone": "+243800000011",
+            "items": [{"id": test_product["id"], "quantity": quantity}],
+        },
+    )
+    assert response.status_code == 201
+
+    with db_connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT stock FROM products WHERE id = %s",
+            (test_product["id"],),
+        )
+        row = cursor.fetchone()
+    remaining = int(row[0] if isinstance(row, (tuple, list)) else row["stock"])
+    assert remaining == initial_stock - quantity
+
+
+def test_create_order_rejects_quantity_above_stock(
+    client, test_user, test_product, db_connection
+):
+    with db_connection.cursor() as cursor:
+        cursor.execute(
+            "UPDATE products SET stock = 2 WHERE id = %s",
+            (test_product["id"],),
+        )
+    db_connection.commit()
+
+    _login_as_user(client, test_user)
+    headers = get_csrf_headers(client)
+    response = client.post(
+        "/api/orders",
+        headers=headers,
+        json={
+            "phone": "+243800000012",
+            "items": [{"id": test_product["id"], "quantity": 5}],
+        },
+    )
+    assert response.status_code == 400
+    payload = response.get_json()
+    assert "Stock insuffisant" in payload["error"]
+
+    with db_connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT stock FROM products WHERE id = %s",
+            (test_product["id"],),
+        )
+        row = cursor.fetchone()
+    assert int(row[0] if isinstance(row, (tuple, list)) else row["stock"]) == 2
+
+
+def test_create_order_multi_product_rolls_back_on_insufficient_stock(
+    client, test_user, test_product, db_connection
+):
+    from factories import create_product
+
+    second = create_product(
+        db_connection,
+        name="Produit Secondaire",
+        price=5.0,
+        stock=1,
+        category=test_product["category"],
+    )
+    with db_connection.cursor() as cursor:
+        cursor.execute(
+            "UPDATE products SET stock = 4 WHERE id = %s",
+            (test_product["id"],),
+        )
+    db_connection.commit()
+
+    _login_as_user(client, test_user)
+    headers = get_csrf_headers(client)
+    response = client.post(
+        "/api/orders",
+        headers=headers,
+        json={
+            "phone": "+243800000013",
+            "items": [
+                {"id": test_product["id"], "quantity": 2},
+                {"id": second["id"], "quantity": 5},
+            ],
+        },
+    )
+    assert response.status_code == 400
+    assert "Stock insuffisant" in response.get_json()["error"]
+
+    list_response = client.get("/api/orders")
+    assert list_response.status_code == 200
+    assert list_response.get_json() == []
+
+    with db_connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT stock FROM products WHERE id = %s",
+            (test_product["id"],),
+        )
+        first_stock = cursor.fetchone()
+        cursor.execute(
+            "SELECT stock FROM products WHERE id = %s",
+            (second["id"],),
+        )
+        second_stock = cursor.fetchone()
+
+    assert int(
+        first_stock[0] if isinstance(first_stock, (tuple, list)) else first_stock["stock"]
+    ) == 4
+    assert int(
+        second_stock[0]
+        if isinstance(second_stock, (tuple, list))
+        else second_stock["stock"]
+    ) == 1
+
+
+def test_create_order_stores_product_snapshots(client, test_user, test_product, db_connection):
+    _login_as_user(client, test_user)
+    headers = get_csrf_headers(client)
+    response = client.post(
+        "/api/orders",
+        headers=headers,
+        json={
+            "phone": "+243800000014",
+            "items": [{"id": test_product["id"], "quantity": 1}],
+        },
+    )
+    assert response.status_code == 201
+    order_id = response.get_json()["id"]
+
+    with db_connection.cursor() as cursor:
+        cursor.execute(
+            """
+            SELECT product_name, product_image, price
+            FROM order_items
+            WHERE order_id = %s
+            """,
+            (order_id,),
+        )
+        row = cursor.fetchone()
+    if isinstance(row, (tuple, list)):
+        name, image, price = row[0], row[1], row[2]
+    else:
+        name, image, price = row["product_name"], row["product_image"], row["price"]
+    assert name == test_product["name"]
+    assert image == test_product["image"]
+    assert float(price) == float(test_product["price"])
+
+
+def test_concurrent_orders_respect_limited_stock_prepared(
+    client, test_user, test_product, db_connection
+):
+    """Préparé pour une exécution ultérieure (concurrence réelle).
+
+    Ce test documente le scénario attendu : stock=1, deux commandes concurrentes,
+    une seule doit réussir, stock final = 0, aucune commande partielle.
+    Non exécuté dans ce lot (marqué skip) — ne lance pas de threads ici.
+    """
+    import pytest
+
+    pytest.skip(
+        "Test de concurrence préparé pour un lot ultérieur — non exécuté ici."
+    )
+
+    # Scénario cible (référence pour une future exécution contrôlée) :
+    # 1. Mettre stock=1 sur test_product
+    # 2. Lancer deux POST /api/orders concurrentes quantity=1
+    # 3. Assert : exactement une réponse 201, une réponse 400 stock
+    # 4. Assert : stock final == 0 et une seule commande créée
+    _ = (client, test_user, test_product, db_connection)

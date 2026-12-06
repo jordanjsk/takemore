@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import type { CheckoutLine } from '../types/order'
-import { formatMoney } from '../types/cart'
+import { useFormatMoney } from '../hooks/useShopSettings'
 import { getProductImageUrl, PLACEHOLDER_IMAGE } from '../utils/image'
 
 function LineImage({ image, name }: { image: string | null; name: string }) {
@@ -22,6 +22,7 @@ function LineImage({ image, name }: { image: string | null; name: string }) {
 }
 
 export function CheckoutLines({ lines }: { lines: readonly CheckoutLine[] }) {
+  const formatMoney = useFormatMoney()
   return (
     <div className="cart-items">
       {lines.map((line) => (

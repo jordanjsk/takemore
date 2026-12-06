@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { fetchAdminOrders, fetchAdminStats } from '../../services/admin'
 import { fetchVisitStats } from '../../services/visits'
 import type { AdminOrder, AdminStats } from '../../types/admin'
-import { formatMoney } from '../../types/cart'
+import { useFormatMoney } from '../../hooks/useShopSettings'
 
 function statusClass(status: string): string {
   const normalized = status.trim().toLowerCase()
@@ -25,6 +25,7 @@ export function AdminDashboardSection({
   onViewAllOrders,
   onOpenAnalytics,
 }: AdminDashboardSectionProps) {
+  const formatMoney = useFormatMoney()
   const [stats, setStats] = useState<AdminStats | null>(null)
   const [statsLoading, setStatsLoading] = useState(true)
   const [statsError, setStatsError] = useState<string | null>(null)

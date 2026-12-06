@@ -556,9 +556,32 @@ def update_or_delete_product(id):
         previous = conn.execute(
             'SELECT image FROM products WHERE id = %s', (id,)
         ).fetchone()
-        conn.execute('DELETE FROM products WHERE id = %s', (id,))
-        conn.commit()
         if previous:
+            # Backfill snapshots avant détachement : l'historique conserve nom/image.
+            conn.execute(
+                '''
+                UPDATE order_items AS oi
+                SET
+                    product_name = COALESCE(NULLIF(oi.product_name, ''), p.name),
+                    product_image = COALESCE(NULLIF(oi.product_image, ''), p.image)
+                FROM products AS p
+                WHERE oi.product_id = p.id AND oi.product_id = %s
+                ''',
+                (id,),
+            )
+            # Détacher les lignes avant DELETE pour rester compatible même si
+            # la FK legacy est encore en ON DELETE CASCADE.
+            conn.execute(
+                'UPDATE order_items SET product_id = NULL WHERE product_id = %s',
+                (id,),
+            )
+            # Préserver les avis (product_id nullable) et éviter IntegrityError.
+            conn.execute(
+                'UPDATE reviews SET product_id = NULL WHERE product_id = %s',
+                (id,),
+            )
+            conn.execute('DELETE FROM products WHERE id = %s', (id,))
+            conn.commit()
             maybe_delete_unused_upload(conn, previous.get('image'))
         conn.close()
         return jsonify({'success': True})
@@ -618,6 +641,33 @@ def delete_category(id):
     conn.close()
     return jsonify({'success': True})
 
+def parse_strict_positive_int(value):
+    """Accepte uniquement un entier strictement positif (pas de bool, float, ni conversion silencieuse).
+
+    Retourne (quantity, error_message). error_message est None si la valeur est valide.
+    """
+    if isinstance(value, bool):
+        return None, 'Quantité invalide.'
+    if isinstance(value, int):
+        if value <= 0:
+            return None, 'La quantité doit être supérieure à 0.'
+        return value, None
+    if isinstance(value, float):
+        # Rejette 1.5 et 2.0 : aucune conversion silencieuse vers int.
+        return None, 'Quantité invalide.'
+    if isinstance(value, str):
+        trimmed = value.strip()
+        if not trimmed:
+            return None, 'Quantité invalide.'
+        # Forme historique acceptée : chaîne d'entier positif ("2"), sans décimale ni signe.
+        if re.fullmatch(r'[1-9]\d*', trimmed):
+            return int(trimmed), None
+        if re.fullmatch(r'0+', trimmed) or re.fullmatch(r'-\d+', trimmed):
+            return None, 'La quantité doit être supérieure à 0.'
+        return None, 'Quantité invalide.'
+    return None, 'Quantité invalide.'
+
+
 # Legacy api endpoints mapping for backwards compatibility
 @app.route('/api/orders', methods=['GET'])
 def get_orders_legacy():
@@ -643,9 +693,11 @@ def get_orders_legacy():
     for o in orders:
         order_dict = dict(o)
         items = conn.execute('''
-            SELECT oi.quantity as qty, oi.price, p.name, p.image 
-            FROM order_items oi 
-            LEFT JOIN products p ON oi.product_id = p.id 
+            SELECT oi.quantity as qty, oi.price,
+                   COALESCE(NULLIF(oi.product_name, ''), p.name, 'Produit indisponible') AS name,
+                   COALESCE(NULLIF(oi.product_image, ''), p.image) AS image
+            FROM order_items oi
+            LEFT JOIN products p ON oi.product_id = p.id
             WHERE oi.order_id = %s
         ''', (o['id'],)).fetchall()
         order_dict['items'] = [dict(i) for i in items]
@@ -666,55 +718,140 @@ def create_order_legacy():
     if 'items' not in data or not isinstance(data['items'], list) or len(data['items']) == 0:
         return jsonify({'error': 'La commande doit contenir au moins un produit.'}), 400
 
-    conn = get_db()
-    c = conn.cursor()
-    
-    total_calculated = 0.0
-    valid_items = []
-    
+    requested_qty: dict[int, int] = {}
     for item in data['items']:
-        product_id = item.get('product_id') or item.get('id')
-        try:
-            quantity = int(item.get('quantity') or item.get('qty', 1))
-        except (ValueError, TypeError):
-            conn.close()
-            logging.warning(f"Commande rejetée: quantité invalide pour le produit {product_id}")
+        if not isinstance(item, dict):
             return jsonify({'error': 'Quantité invalide.'}), 400
-            
-        if quantity <= 0:
-            conn.close()
-            logging.warning(f"Commande rejetée: tentative d'achat avec quantité négative ({quantity})")
-            return jsonify({'error': 'La quantité doit être supérieure à 0.'}), 400
-            
-        product = conn.execute('SELECT id, price FROM products WHERE id = %s', (product_id,)).fetchone()
-        if not product:
-            conn.close()
-            logging.warning(f"Commande rejetée: tentative d'achat d'un produit inexistant ({product_id})")
-            return jsonify({'error': f"Le produit {product_id} n'existe pas."}), 400
-            
-        product_price = float(product['price'])
-        total_calculated += product_price * quantity
-        
-        valid_items.append({
-            'product_id': product_id,
-            'quantity': quantity,
-            'price': product_price
-        })
+
+        raw_product_id = item.get('product_id', item.get('id'))
+        try:
+            product_id = int(raw_product_id)
+        except (ValueError, TypeError):
+            logging.warning("Commande rejetée: identifiant produit invalide")
+            return jsonify({'error': 'Quantité invalide.'}), 400
+
+        if 'quantity' in item:
+            raw_quantity = item.get('quantity')
+        elif 'qty' in item:
+            raw_quantity = item.get('qty')
+        else:
+            logging.warning(
+                f"Commande rejetée: quantité absente pour le produit {product_id}"
+            )
+            return jsonify({'error': 'Quantité invalide.'}), 400
+
+        quantity, quantity_error = parse_strict_positive_int(raw_quantity)
+        if quantity_error is not None:
+            logging.warning(
+                f"Commande rejetée: quantité invalide pour le produit {product_id} ({raw_quantity!r})"
+            )
+            return jsonify({'error': quantity_error}), 400
+
+        requested_qty[product_id] = requested_qty.get(product_id, 0) + quantity
 
     phone = escape(data.get('phone', '').strip())
     status = 'En attente'
-    
-    order_id = conn.execute('INSERT INTO orders (user_id, phone, total_price, status, created_at) VALUES (%s, %s, %s, %s, %s) RETURNING id',
-              (user_id, phone, total_calculated, status, time.strftime("%Y-%m-%d"))
-    ).fetchone()['id']
-    
-    for item in valid_items:
-        c.execute('INSERT INTO order_items (order_id, product_id, quantity, price) VALUES (%s, %s, %s, %s)',
-                  (order_id, item['product_id'], item['quantity'], item['price']))
-                  
-    conn.commit()
-    conn.close()
-    
+    conn = get_db()
+    try:
+        c = conn.cursor()
+        total_calculated = 0.0
+        valid_items = []
+
+        # Ordre déterministe pour éviter les interblocages FOR UPDATE.
+        for product_id in sorted(requested_qty.keys()):
+            quantity = requested_qty[product_id]
+            product = conn.execute(
+                '''
+                SELECT id, name, price, image, stock
+                FROM products
+                WHERE id = %s
+                FOR UPDATE
+                ''',
+                (product_id,),
+            ).fetchone()
+            if not product:
+                conn.rollback()
+                logging.warning(
+                    f"Commande rejetée: tentative d'achat d'un produit inexistant ({product_id})"
+                )
+                return jsonify({'error': f"Le produit {product_id} n'existe pas."}), 400
+
+            stock = product['stock']
+            available = None if stock is None else int(stock)
+            if available is not None and quantity > available:
+                conn.rollback()
+                product_label = product['name'] or f'#{product_id}'
+                logging.warning(
+                    f"Commande rejetée: stock insuffisant produit {product_id} "
+                    f"(demandé={quantity}, dispo={available})"
+                )
+                return jsonify({
+                    'error': (
+                        f"Stock insuffisant pour « {product_label} » "
+                        f"(disponible : {available}, demandé : {quantity})."
+                    )
+                }), 400
+
+            product_price = float(product['price'])
+            total_calculated += product_price * quantity
+            valid_items.append({
+                'product_id': product_id,
+                'quantity': quantity,
+                'price': product_price,
+                'product_name': product['name'] or '',
+                'product_image': product['image'] or '',
+                'available': available,
+            })
+
+        order_id = conn.execute(
+            '''
+            INSERT INTO orders (user_id, phone, total_price, status, created_at)
+            VALUES (%s, %s, %s, %s, %s)
+            RETURNING id
+            ''',
+            (user_id, phone, total_calculated, status, time.strftime("%Y-%m-%d")),
+        ).fetchone()['id']
+
+        for item in valid_items:
+            c.execute(
+                '''
+                INSERT INTO order_items
+                    (order_id, product_id, product_name, product_image, quantity, price)
+                VALUES (%s, %s, %s, %s, %s, %s)
+                ''',
+                (
+                    order_id,
+                    item['product_id'],
+                    item['product_name'],
+                    item['product_image'],
+                    item['quantity'],
+                    item['price'],
+                ),
+            )
+            if item['available'] is not None:
+                c.execute(
+                    '''
+                    UPDATE products
+                    SET stock = stock - %s
+                    WHERE id = %s AND stock >= %s
+                    ''',
+                    (item['quantity'], item['product_id'], item['quantity']),
+                )
+                if c.rowcount != 1:
+                    conn.rollback()
+                    return jsonify({
+                        'error': (
+                            f"Stock insuffisant pour « {item['product_name'] or item['product_id']} »."
+                        )
+                    }), 400
+
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
     logging.info(f"Commande #{order_id} sécurisée créée. Total vérifié: {total_calculated}$")
     return jsonify({'id': order_id, 'success': True, 'total_paye': total_calculated}), 201
 
@@ -755,9 +892,11 @@ def admin_get_orders():
         }
         
         items = conn.execute('''
-            SELECT oi.quantity, oi.price, p.name, p.image as image_url 
-            FROM order_items oi 
-            JOIN products p ON oi.product_id = p.id 
+            SELECT oi.quantity, oi.price,
+                   COALESCE(NULLIF(oi.product_name, ''), p.name, 'Produit indisponible') AS name,
+                   COALESCE(NULLIF(oi.product_image, ''), p.image) AS image_url
+            FROM order_items oi
+            LEFT JOIN products p ON oi.product_id = p.id
             WHERE oi.order_id = %s
         ''', (o['id'],)).fetchall()
         order_dict['items'] = [dict(i) for i in items]
@@ -788,9 +927,11 @@ def admin_get_order(id):
     }
     
     items = conn.execute('''
-        SELECT oi.product_id, oi.quantity, oi.price, p.name, p.image as image_url 
-        FROM order_items oi 
-        JOIN products p ON oi.product_id = p.id 
+        SELECT oi.product_id, oi.quantity, oi.price,
+               COALESCE(NULLIF(oi.product_name, ''), p.name, 'Produit indisponible') AS name,
+               COALESCE(NULLIF(oi.product_image, ''), p.image) AS image_url
+        FROM order_items oi
+        LEFT JOIN products p ON oi.product_id = p.id
         WHERE oi.order_id = %s
     ''', (id,)).fetchall()
     
@@ -873,9 +1014,13 @@ def generate_invoice_pdf(order_id, conn):
     ''', (order_id,)).fetchone()
     
     items = conn.execute('''
-        SELECT p.name, oi.quantity, oi.price, (oi.quantity * oi.price) as total_line
-        FROM order_items oi 
-        JOIN products p ON oi.product_id = p.id 
+        SELECT
+            COALESCE(NULLIF(oi.product_name, ''), p.name, 'Produit indisponible') AS name,
+            oi.quantity,
+            oi.price,
+            (oi.quantity * oi.price) AS total_line
+        FROM order_items oi
+        LEFT JOIN products p ON oi.product_id = p.id
         WHERE oi.order_id = %s
     ''', (order_id,)).fetchall()
     
@@ -1108,7 +1253,7 @@ def delete_page(slug):
         conn.close()
     return jsonify({'success': True})
 
-SHOP_CURRENCIES = ('USD', 'EUR', 'GBP')
+SHOP_CURRENCIES = ('USD', 'EUR', 'GBP', 'CDF')
 
 def ensure_shop_settings_table(conn):
     conn.execute(
@@ -1164,7 +1309,7 @@ def validate_shop_settings(data):
     if len(address) > 400:
         return None, 'L’adresse est trop longue.'
     if currency not in SHOP_CURRENCIES:
-        return None, 'La devise doit être USD, EUR ou GBP.'
+        return None, 'La devise doit être USD, EUR, GBP ou CDF.'
     return {
         'shop_name': shop_name,
         'contact_email': contact_email,

@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { fetchAdminOrders } from '../../services/admin'
 import type { AdminOrder } from '../../types/admin'
-import { formatMoney } from '../../types/cart'
+import { useFormatMoney } from '../../hooks/useShopSettings'
 
 interface AdminNotificationsProps {
   onOpenOrder: (orderId: number) => void
@@ -13,6 +13,7 @@ function isPending(order: AdminOrder): boolean {
 }
 
 export function AdminNotifications({ onOpenOrder, onOpenOrders }: AdminNotificationsProps) {
+  const formatMoney = useFormatMoney()
   const [orders, setOrders] = useState<AdminOrder[]>([])
   const [isOpen, setIsOpen] = useState(false)
   const [isLoading, setIsLoading] = useState(true)

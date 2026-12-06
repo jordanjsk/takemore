@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from 'react'
 import { useCart } from '../hooks/useCart'
-import { formatMoney } from '../types/cart'
+import { useFormatMoney } from '../hooks/useShopSettings'
 import { toCheckoutLines, type ConfirmedOrder } from '../types/order'
 import { createOrder } from '../services/orders'
 import type { AuthUser } from '../services/auth'
@@ -17,6 +17,7 @@ interface CartModalProps {
 }
 
 export function CartModal({ isOpen, onClose, currentUser, onRequireAuth }: CartModalProps) {
+  const formatMoney = useFormatMoney()
   const {
     items,
     cartCount,

@@ -10,7 +10,7 @@ import {
 } from '../../services/admin'
 import type { AdminOrder, AdminOrderFocus, AdminOrderItem } from '../../types/admin'
 import { ADMIN_PAGE_SIZE } from '../../types/admin'
-import { formatMoney } from '../../types/cart'
+import { useFormatMoney } from '../../hooks/useShopSettings'
 import { getProductImageUrl, PLACEHOLDER_IMAGE } from '../../utils/image'
 
 const ORDER_STATUS_FILTERS = ['En attente', 'En cours', 'Expédiée', 'Livrée', 'Validée', 'Annulée'] as const
@@ -55,10 +55,13 @@ function whatsAppPhone(phone: string): string | null {
   return normalized ? normalized : null
 }
 
-function whatsAppMessage(order: AdminOrder): string {
+function whatsAppMessage(
+  order: AdminOrder,
+  formatAmount: (amount: number) => string,
+): string {
   const clientName = order.clientName.startsWith('Client #') ? 'Client' : order.clientName
   const lines = order.items.map(
-    (item) => `- ${itemName(item)} (Quantité : ${item.quantity}, Prix : ${formatMoney(item.price)})`,
+    (item) => `- ${itemName(item)} (Quantité : ${item.quantity}, Prix : ${formatAmount(item.price)})`,
   )
   return [
     `Bonjour ${clientName},`,
@@ -66,7 +69,7 @@ function whatsAppMessage(order: AdminOrder): string {
     'Vous avez commandé :',
     ...lines,
     '',
-    `Pour un total de : ${formatMoney(order.totalPrice)}`,
+    `Pour un total de : ${formatAmount(order.totalPrice)}`,
     '',
     'Les délais de livraison sont compris entre 24 et 72 heures, avec une garantie de 7 jours.',
     '',
@@ -110,6 +113,7 @@ interface AdminOrdersSectionProps {
 }
 
 export function AdminOrdersSection({ focusOrder = null }: AdminOrdersSectionProps) {
+  const formatMoney = useFormatMoney()
   const [orders, setOrders] = useState<AdminOrder[]>([])
   const [isLoading, setIsLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
@@ -366,7 +370,7 @@ export function AdminOrdersSection({ focusOrder = null }: AdminOrdersSectionProp
     setWhatsAppBusyId(order.id)
     try {
       await updateAdminOrderStatus(order.id, 'Validée')
-      const url = `https://wa.me/${phone}?text=${encodeURIComponent(whatsAppMessage(order))}`
+      const url = `https://wa.me/${phone}?text=${encodeURIComponent(whatsAppMessage(order, formatMoney))}`
       window.open(url, '_blank', 'noopener,noreferrer')
       setReloadKey((key) => key + 1)
       if (selectedOrderId === order.id) {
