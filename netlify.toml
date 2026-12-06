@@ -1,2 +1,15 @@
+# Déploiement Netlify — frontend React (Takemore)
+# Le backend Flask reste hébergé séparément sur Render.
+# Aucun proxy /api ici : React appelle directement l'API Render.
+
 [build]
-  publish = "frontend"
+  base = "frontend-react"
+  command = "npm run build"
+  publish = "dist"
+
+# SPA : fichiers existants (JS/CSS/assets) servis en priorité ;
+# les routes frontend inconnues renvoient index.html.
+[[redirects]]
+  from = "/*"
+  to = "/index.html"
+  status = 200
