@@ -11,6 +11,7 @@ __pycache__/
 
 # Base SQLite locale
 backend/shop.db
+backend/shop_recovery_backup.db
 
 # Fichiers temporaires
 *.log

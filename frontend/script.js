@@ -120,17 +120,27 @@ function handleApiError(error, defaultMessage = 'Une erreur est survenue') {
     showToast(defaultMessage, 'error');
 }
 
+async function refreshCsrfToken() {
+    const response = await fetch(`${API_URL}/csrf-token`, {
+        method: 'GET',
+        credentials: 'include'
+    });
+    if (!response.ok) {
+        throw new Error(`Impossible de récupérer le token CSRF (HTTP ${response.status})`);
+    }
+    const data = await response.json();
+    if (!data || !data.csrf_token) {
+        throw new Error('Token CSRF absent de la réponse du serveur.');
+    }
+    sessionStorage.setItem('csrf_token', data.csrf_token);
+    return data.csrf_token;
+}
+
 // Initialize cart from storage on load
 document.addEventListener('DOMContentLoaded', async () => {
     // Récupérer le token CSRF au démarrage
     try {
-        const response = await fetch(`${API_URL}/csrf-token`);
-        if (response.ok) {
-            const data = await response.json();
-            if (data.csrf_token) {
-                sessionStorage.setItem('csrf_token', data.csrf_token);
-            }
-        }
+        await refreshCsrfToken();
     } catch (e) {
         console.error("Erreur lors de la récupération du token CSRF:", e);
     }
@@ -622,11 +632,86 @@ function closeProfile() {
     document.getElementById('profileModal').classList.remove('active');
 }
 
-function logout() {
-    currentUser = null;
-    updateAccountButton();
-    closeProfile();
-    showPublicSite();
+let isLoggingOut = false;
+
+function isCsrfErrorResponse(status, rawText) {
+    if ((status !== 400 && status !== 403) || typeof rawText !== 'string' || !rawText) {
+        return false;
+    }
+    try {
+        const payload = JSON.parse(rawText);
+        if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+            return false;
+        }
+        if (payload.code === 'CSRF_ERROR') {
+            return true;
+        }
+        const haystack = `${payload.error || ''} ${payload.message || ''}`;
+        return /csrf/i.test(haystack);
+    } catch {
+        return false;
+    }
+}
+
+async function logout() {
+    if (isLoggingOut) return;
+    isLoggingOut = true;
+
+    try {
+        if (!sessionStorage.getItem('csrf_token')) {
+            await refreshCsrfToken();
+        }
+
+        let response = await fetch(`${API_URL}/logout`, {
+            method: 'POST',
+            credentials: 'include'
+        });
+        let rawText = await response.text();
+
+        // Token CSRF expiré/invalide : renouveler une seule fois, puis réessayer
+        if (isCsrfErrorResponse(response.status, rawText)) {
+            sessionStorage.removeItem('csrf_token');
+            await refreshCsrfToken();
+            response = await fetch(`${API_URL}/logout`, {
+                method: 'POST',
+                credentials: 'include'
+            });
+            rawText = await response.text();
+        }
+
+        let data = null;
+        try {
+            data = rawText ? JSON.parse(rawText) : null;
+        } catch (parseErr) {
+            data = null;
+        }
+
+        if (!response.ok || !data || data.success !== true) {
+            throw new Error((data && (data.error || data.message)) || `Erreur HTTP ${response.status}`);
+        }
+
+        currentUser = null;
+        currentUserType = 'user';
+        allOrders = [];
+        allUsers = [];
+        sessionStorage.removeItem('csrf_token');
+
+        try {
+            await refreshCsrfToken();
+        } catch (csrfErr) {
+            console.warn('Impossible de rafraîchir le token CSRF après déconnexion:', csrfErr);
+        }
+
+        updateAccountButton();
+        closeProfile();
+        showPublicSite();
+        showToast('Déconnecté avec succès', 'info');
+    } catch (error) {
+        console.error('Erreur lors de la déconnexion:', error);
+        showToast('Échec de la déconnexion côté serveur. La session reste peut-être active.', 'error');
+    } finally {
+        isLoggingOut = false;
+    }
 }
 
 // Admin Navigation
