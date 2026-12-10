@@ -1,0 +1,42 @@
+services:
+  - type: web
+    name: takemore-backend
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    plan: starter
+    region: frankfurt
+    envVars:
+      - key: FLASK_ENV
+        value: production
+      - key: RENDER
+        value: "true"
+      - key: SECRET_KEY
+        generateValue: true
+      - key: DATABASE_URL
+        fromDatabase:
+          name: takemore-db
+          property: connectionString
+      - key: ALLOWED_ORIGINS
+        value: https://takemore.netlify.app
+      - key: MAIL_USERNAME
+        sync: false
+      - key: MAIL_PASSWORD
+        sync: false
+      - key: MAIL_DEFAULT_SENDER
+        sync: false
+      - key: STATS_CACHE_TTL
+        value: "60"
+    healthCheckPath: /api/health
+    autoDeploy: false
+    disk:
+      name: uploads-disk
+      mountPath: /app/backend/static/uploads
+      sizeGB: 1
+
+databases:
+  - name: takemore-db
+    plan: starter
+    region: frankfurt
+    databaseName: takemore
+    user: takemore_user

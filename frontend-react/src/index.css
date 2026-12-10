@@ -1,0 +1,26 @@
+﻿* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  min-height: 100%;
+  margin: 0;
+}
+
+body {
+  min-width: 320px;
+}
+
+.auth-message {
+  margin: 16px 0;
+  font-size: 0.9rem;
+  line-height: 1.5;
+  color: var(--text-muted, #64748b);
+  text-align: center;
+}
+
+.auth-message-error {
+  color: var(--danger-dark, #991b1b);
+}
